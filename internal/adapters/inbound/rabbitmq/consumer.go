@@ -3,6 +3,7 @@ package rabbitmq
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"time"
 
@@ -12,6 +13,8 @@ import (
 	"notification-microservice/domain"
 	"notification-microservice/internal/ports/inbound"
 )
+
+var ErrDeliveriesClosed = errors.New("rabbitmq deliveries channel closed unexpectedly")
 
 type Consumer struct {
 	processor  inbound.NotificationProcessor
@@ -25,7 +28,10 @@ func NewConsumer(processor inbound.NotificationProcessor, deliveries <-chan amqp
 func (c *Consumer) ProcessMessage(ctx context.Context, msg amqp.Delivery) error {
 	var notification domain.Notification
 	if err := json.Unmarshal(msg.Body, &notification); err != nil {
-		return fmt.Errorf("decode notification payload: %w", err)
+		return fmt.Errorf("%w: decode notification payload: %v", domain.ErrInvalidPayload, err)
+	}
+	if err := notification.Validate(); err != nil {
+		return err
 	}
 
 	if notification.CreatedAt == "" {
@@ -37,11 +43,22 @@ func (c *Consumer) ProcessMessage(ctx context.Context, msg amqp.Delivery) error 
 
 func (c *Consumer) Start(ctx context.Context) error {
 	logrus.Info("Starting notification consumer, listening for messages...")
-	for msg := range c.deliveries {
-		c.handleDelivery(ctx, msg)
+	for {
+		select {
+		case <-ctx.Done():
+			logrus.Info("Notification consumer stopped due to context cancellation")
+			return nil
+		case msg, ok := <-c.deliveries:
+			if !ok {
+				if ctx.Err() != nil {
+					logrus.Info("Notification consumer stopped due to context cancellation")
+					return nil
+				}
+				return ErrDeliveriesClosed
+			}
+			c.handleDelivery(ctx, msg)
+		}
 	}
-	logrus.Warn("RabbitMQ delivery channel closed, stopping consumer")
-	return nil
 }
 
 func (c *Consumer) handleDelivery(ctx context.Context, msg amqp.Delivery) {
@@ -52,7 +69,8 @@ func (c *Consumer) handleDelivery(ctx context.Context, msg amqp.Delivery) {
 
 	if err := c.ProcessMessage(ctx, msg); err != nil {
 		logrus.Errorf("Error processing notification message: %v", err)
-		logDeliveryError("reject", msg.Nack(false, false))
+		requeue := !errors.Is(err, domain.ErrInvalidPayload)
+		logDeliveryError("reject", msg.Nack(false, requeue))
 		return
 	}
 

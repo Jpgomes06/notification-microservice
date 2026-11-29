@@ -33,6 +33,17 @@ func NewNotificationService(optOutChecker OptOutChecker, repository Notification
 }
 
 func (s *NotificationService) Send(notification domain.Notification) error {
+	if notification.ID == "" {
+		id, err := domain.NewNotificationID()
+		if err != nil {
+			return err
+		}
+		notification.ID = id
+	}
+	if err := notification.Validate(); err != nil {
+		return err
+	}
+
 	optedOut, err := s.optOutChecker.IsOptedOut(notification.UserID)
 	if err != nil {
 		return fmt.Errorf("%w for user %s: %v", ErrOptOutCheck, notification.UserID, err)

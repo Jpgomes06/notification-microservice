@@ -3,13 +3,42 @@ package mongodb
 import (
 	"context"
 	"fmt"
+	"time"
 
+	"go.mongodb.org/mongo-driver/bson"
 	"go.mongodb.org/mongo-driver/mongo"
+	"go.mongodb.org/mongo-driver/mongo/options"
 
 	"notification-microservice/domain"
 )
 
 const NotificationCollectionName = "notification"
+
+type notificationDocument struct {
+	ID        string `bson:"_id"`
+	UserID    string `bson:"user_id"`
+	Message   string `bson:"message"`
+	Type      string `bson:"type"`
+	CreatedAt string `bson:"created_at"`
+	Status    string `bson:"status"`
+}
+
+const notificationStatusSent = "sent"
+const notificationStatusPending = "pending"
+const notificationStatusSending = "sending"
+
+const notificationClaimTimeout = 30 * time.Second
+
+func toNotificationDocument(notification domain.Notification) notificationDocument {
+	return notificationDocument{
+		ID:        notification.ID,
+		UserID:    notification.UserID,
+		Message:   notification.Message,
+		Type:      notification.Type,
+		CreatedAt: notification.CreatedAt,
+		Status:    notificationStatusPending,
+	}
+}
 
 type NotificationRepository struct {
 	collection *mongo.Collection
@@ -19,14 +48,68 @@ func NewNotificationRepository(db *mongo.Database) *NotificationRepository {
 	return &NotificationRepository{collection: db.Collection(NotificationCollectionName)}
 }
 
-func (r *NotificationRepository) Save(ctx context.Context, notification domain.Notification) error {
+func (r *NotificationRepository) Save(ctx context.Context, notification domain.Notification) (bool, error) {
+	if r.collection == nil {
+		return false, fmt.Errorf("mongo collection is not initialized")
+	}
+
+	document := toNotificationDocument(notification)
+	filter := bson.M{"_id": notification.ID}
+	if _, err := r.collection.UpdateOne(ctx, filter, bson.M{"$setOnInsert": document}, options.Update().SetUpsert(true)); err != nil {
+		return false, fmt.Errorf("upsert notification into mongodb: %w", err)
+	}
+
+	claimFilter := bson.M{
+		"_id": notification.ID,
+		"$or": []bson.M{
+			{"status": bson.M{"$in": []string{notificationStatusPending, ""}}},
+			{"status": notificationStatusSending, "claimed_at": bson.M{"$lt": time.Now().Add(-notificationClaimTimeout)}},
+		},
+	}
+	result := r.collection.FindOneAndUpdate(ctx, claimFilter,
+		bson.M{"$set": bson.M{"status": notificationStatusSending, "claimed_at": time.Now()}},
+		options.FindOneAndUpdate().SetReturnDocument(options.After),
+	)
+	var claimed notificationDocument
+	if err := result.Decode(&claimed); err != nil {
+		if err == mongo.ErrNoDocuments {
+			return false, nil
+		}
+		return false, fmt.Errorf("claim notification in mongodb: %w", err)
+	}
+	return true, nil
+}
+
+func (r *NotificationRepository) Release(ctx context.Context, notificationID string) error {
 	if r.collection == nil {
 		return fmt.Errorf("mongo collection is not initialized")
 	}
-
-	if _, err := r.collection.InsertOne(ctx, notification); err != nil {
-		return fmt.Errorf("insert notification into mongodb: %w", err)
+	result, err := r.collection.UpdateOne(ctx,
+		bson.M{"_id": notificationID, "status": notificationStatusSending},
+		bson.M{"$set": bson.M{"status": notificationStatusPending}, "$unset": bson.M{"claimed_at": ""}},
+	)
+	if err != nil {
+		return fmt.Errorf("release notification claim in mongodb: %w", err)
 	}
+	if result.MatchedCount == 0 {
+		return fmt.Errorf("notification %s is not claimed in mongodb", notificationID)
+	}
+	return nil
+}
 
+func (r *NotificationRepository) MarkSent(ctx context.Context, notificationID string) error {
+	if r.collection == nil {
+		return fmt.Errorf("mongo collection is not initialized")
+	}
+	result, err := r.collection.UpdateOne(ctx,
+		bson.M{"_id": notificationID, "status": notificationStatusSending},
+		bson.M{"$set": bson.M{"status": notificationStatusSent}, "$unset": bson.M{"claimed_at": ""}},
+	)
+	if err != nil {
+		return fmt.Errorf("mark notification as sent in mongodb: %w", err)
+	}
+	if result.MatchedCount == 0 {
+		return fmt.Errorf("notification %s not found in mongodb", notificationID)
+	}
 	return nil
 }

@@ -1,7 +1,11 @@
 package outbound
 
-import "notification-microservice/domain"
+import (
+	"context"
+
+	"notification-microservice/domain"
+)
 
 type NotificationProvider interface {
-	Send(notification domain.Notification) error
+	Send(ctx context.Context, notification domain.Notification) error
 }

@@ -8,101 +8,84 @@ import (
 	amqp "github.com/rabbitmq/amqp091-go"
 )
 
-var (
-	conn       *amqp.Connection
-	ch         *amqp.Channel
-	consumerCh *amqp.Channel
-)
-
-func InitRabbitMQ(url string) error {
-	var err error
-	conn, err = amqp.Dial(url)
-	if err != nil {
-		return fmt.Errorf("failed to connect to RabbitMQ: %w", err)
-	}
-	ch, err = conn.Channel()
-	if err != nil {
-		return fmt.Errorf("failed to open a channel: %w", err)
-	}
-	_, err = ch.QueueDeclare(
-		"notifications",
-		true,
-		false,
-		false,
-		false,
-		nil,
-	)
-	if err != nil {
-		return fmt.Errorf("failed to declare a queue: %w", err)
-	}
-	return nil
+type Client struct {
+	connection *amqp.Connection
+	publish    *amqp.Channel
+	consumer   *amqp.Channel
+	queue      string
 }
 
-func Close() {
-	CloseConsumer()
-	if ch != nil {
-		ch.Close()
-	}
-	if conn != nil {
-		conn.Close()
-	}
-}
-
-func CloseConsumer() {
-	if consumerCh != nil {
-		consumerCh.Close()
-	}
-}
-
-func ConsumeNotifications() (<-chan amqp.Delivery, error) {
-	if conn == nil {
-		return nil, fmt.Errorf("rabbitmq connection is not initialized")
-	}
-
-	var err error
-	consumerCh, err = conn.Channel()
+func NewClient(url, queue string) (*Client, error) {
+	connection, err := amqp.Dial(url)
 	if err != nil {
-		return nil, fmt.Errorf("failed to open consumer channel: %w", err)
+		return nil, fmt.Errorf("connect to rabbitmq: %w", err)
 	}
-
-	if err := consumerCh.Qos(10, 0, false); err != nil {
-		return nil, fmt.Errorf("failed to set consumer QoS: %w", err)
-	}
-
-	msgs, err := consumerCh.Consume(
-		"notifications",
-		"",
-		false,
-		false,
-		false,
-		false,
-		nil,
-	)
+	publish, err := connection.Channel()
 	if err != nil {
-		return nil, fmt.Errorf("failed to register consumer: %w", err)
+		_ = connection.Close()
+		return nil, fmt.Errorf("open rabbitmq publish channel: %w", err)
 	}
-
-	return msgs, nil
+	if _, err := publish.QueueDeclare(queue, true, false, false, false, nil); err != nil {
+		_ = publish.Close()
+		_ = connection.Close()
+		return nil, fmt.Errorf("declare rabbitmq queue: %w", err)
+	}
+	return &Client{connection: connection, publish: publish, queue: queue}, nil
 }
 
-func PublishNotification(message []byte) error {
-	if ch == nil {
-		return fmt.Errorf("rabbitmq channel is not initialized")
+func (c *Client) ConsumeNotifications() (<-chan amqp.Delivery, error) {
+	channel, err := c.connection.Channel()
+	if err != nil {
+		return nil, fmt.Errorf("open rabbitmq consumer channel: %w", err)
 	}
+	if err := channel.Qos(10, 0, false); err != nil {
+		_ = channel.Close()
+		return nil, fmt.Errorf("set rabbitmq consumer qos: %w", err)
+	}
+	deliveries, err := channel.Consume(c.queue, "", false, false, false, false, nil)
+	if err != nil {
+		_ = channel.Close()
+		return nil, fmt.Errorf("register rabbitmq consumer: %w", err)
+	}
+	c.consumer = channel
+	return deliveries, nil
+}
+
+func (c *Client) PublishNotification(message []byte) error {
 	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 	defer cancel()
-	err := ch.PublishWithContext(ctx,
-		"",
-		"notifications",
-		false,
-		false,
-		amqp.Publishing{
-			ContentType: "application/json",
-			Body:        message,
-		})
-	if err != nil {
-		return fmt.Errorf("failed to publish a message: %w", err)
+	if err := c.publish.PublishWithContext(ctx, "", c.queue, false, false, amqp.Publishing{
+		ContentType: "application/json",
+		Body:        message,
+	}); err != nil {
+		return fmt.Errorf("publish rabbitmq message: %w", err)
 	}
-
 	return nil
+}
+
+func (c *Client) CloseConsumer() error {
+	if c.consumer == nil {
+		return nil
+	}
+	err := c.consumer.Close()
+	c.consumer = nil
+	return err
+}
+
+func (c *Client) Close() error {
+	var firstErr error
+	if err := c.CloseConsumer(); err != nil && firstErr == nil {
+		firstErr = err
+	}
+	if c.publish != nil {
+		if err := c.publish.Close(); err != nil && firstErr == nil {
+			firstErr = err
+		}
+	}
+	if c.connection != nil {
+		if err := c.connection.Close(); err != nil && firstErr == nil {
+			firstErr = err
+		}
+	}
+	return firstErr
 }

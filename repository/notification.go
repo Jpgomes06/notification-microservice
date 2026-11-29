@@ -3,8 +3,6 @@ package repository
 import (
 	"encoding/json"
 	"fmt"
-
-	rabbitmqgateway "notification-microservice/infra/rabbitmq-gateway"
 )
 
 type NotificationPublisher interface {
@@ -29,10 +27,4 @@ func (r *NotificationRepository) Publish(notification any) error {
 		return fmt.Errorf("publish notification: %w", err)
 	}
 	return nil
-}
-
-type RabbitMQNotificationPublisher struct{}
-
-func (RabbitMQNotificationPublisher) PublishNotification(message []byte) error {
-	return rabbitmqgateway.PublishNotification(message)
 }
