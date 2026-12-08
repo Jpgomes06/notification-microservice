@@ -113,8 +113,8 @@ func TestConsumer_ProcessMessage_InvalidNotification(t *testing.T) {
 		name string
 		body string
 	}{
-		{name: "required field is empty", body: `{"user_id":"","message":"Olá","type":"email"}`},
-		{name: "unsupported type", body: `{"user_id":"user-123","message":"Olá","type":"fax"}`},
+		{name: "required field is empty", body: `{"notification_id":"event-123","user_id":"","message":"Olá","type":"email","created_at":"2026-12-02T10:00:00Z"}`},
+		{name: "unsupported type", body: `{"notification_id":"event-123","user_id":"user-123","message":"Olá","type":"fax","created_at":"2026-12-02T10:00:00Z"}`},
 	}
 
 	for _, tt := range tests {
@@ -143,10 +143,11 @@ func TestConsumer_ProcessMessage_SaverError(t *testing.T) {
 	c := rabbitmqadapter.NewConsumer(mockProcessor{save: mockSaver.Save}, nil)
 
 	notification := domain.Notification{
-		ID:      "event-999",
-		UserID:  "user-999",
-		Message: "Fail test",
-		Type:    "push",
+		ID:        "event-999",
+		UserID:    "user-999",
+		Message:   "Fail test",
+		Type:      "push",
+		CreatedAt: time.Now().Format(time.RFC3339),
 	}
 	body, _ := json.Marshal(notification)
 
@@ -174,7 +175,7 @@ func TestConsumer_HandleDeliveryNackBehavior(t *testing.T) {
 		},
 		{
 			name:         "processing failure is requeued",
-			body:         []byte(`{"notification_id":"event-123","user_id":"user-123","message":"Hello","type":"email"}`),
+			body:         []byte(`{"notification_id":"event-123","user_id":"user-123","message":"Hello","type":"email","created_at":"2026-12-02T10:00:00Z"}`),
 			processorErr: errors.New("database connection failed"),
 			wantRequeue:  true,
 		},

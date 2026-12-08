@@ -2,11 +2,14 @@ package notification
 
 import (
 	"context"
+	"errors"
 	"fmt"
 
 	"notification-microservice/domain"
 	"notification-microservice/internal/ports/outbound"
 )
+
+var ErrNotificationClaimActive = errors.New("notification claim is still active")
 
 type Processor struct {
 	repository outbound.NotificationRepository
@@ -18,12 +21,18 @@ func NewProcessor(repository outbound.NotificationRepository, provider outbound.
 }
 
 func (p *Processor) Process(ctx context.Context, notification domain.Notification) error {
-	shouldSend, err := p.repository.Save(ctx, notification)
+	claimResult, err := p.repository.Save(ctx, notification)
 	if err != nil {
 		return fmt.Errorf("save notification: %w", err)
 	}
-	if !shouldSend {
+	switch claimResult {
+	case outbound.NotificationAlreadySent:
 		return nil
+	case outbound.NotificationClaimActive:
+		return ErrNotificationClaimActive
+	case outbound.NotificationClaimed:
+	default:
+		return fmt.Errorf("save notification: unexpected claim result %d", claimResult)
 	}
 
 	if err := p.provider.Send(ctx, notification); err != nil {

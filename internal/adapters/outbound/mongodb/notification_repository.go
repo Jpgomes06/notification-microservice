@@ -10,6 +10,7 @@ import (
 	"go.mongodb.org/mongo-driver/mongo/options"
 
 	"notification-microservice/domain"
+	"notification-microservice/internal/ports/outbound"
 )
 
 const NotificationCollectionName = "notification"
@@ -48,15 +49,15 @@ func NewNotificationRepository(db *mongo.Database) *NotificationRepository {
 	return &NotificationRepository{collection: db.Collection(NotificationCollectionName)}
 }
 
-func (r *NotificationRepository) Save(ctx context.Context, notification domain.Notification) (bool, error) {
+func (r *NotificationRepository) Save(ctx context.Context, notification domain.Notification) (outbound.NotificationClaimResult, error) {
 	if r.collection == nil {
-		return false, fmt.Errorf("mongo collection is not initialized")
+		return outbound.NotificationClaimResult(0), fmt.Errorf("mongo collection is not initialized")
 	}
 
 	document := toNotificationDocument(notification)
 	filter := bson.M{"_id": notification.ID}
 	if _, err := r.collection.UpdateOne(ctx, filter, bson.M{"$setOnInsert": document}, options.Update().SetUpsert(true)); err != nil {
-		return false, fmt.Errorf("upsert notification into mongodb: %w", err)
+		return outbound.NotificationClaimResult(0), fmt.Errorf("upsert notification into mongodb: %w", err)
 	}
 
 	claimFilter := bson.M{
@@ -73,11 +74,18 @@ func (r *NotificationRepository) Save(ctx context.Context, notification domain.N
 	var claimed notificationDocument
 	if err := result.Decode(&claimed); err != nil {
 		if err == mongo.ErrNoDocuments {
-			return false, nil
+			var existing notificationDocument
+			if err := r.collection.FindOne(ctx, filter).Decode(&existing); err != nil {
+				return outbound.NotificationClaimResult(0), fmt.Errorf("read notification status from mongodb: %w", err)
+			}
+			if existing.Status == notificationStatusSent {
+				return outbound.NotificationAlreadySent, nil
+			}
+			return outbound.NotificationClaimActive, nil
 		}
-		return false, fmt.Errorf("claim notification in mongodb: %w", err)
+		return outbound.NotificationClaimResult(0), fmt.Errorf("claim notification in mongodb: %w", err)
 	}
-	return true, nil
+	return outbound.NotificationClaimed, nil
 }
 
 func (r *NotificationRepository) Release(ctx context.Context, notificationID string) error {

@@ -2,18 +2,24 @@ package notification
 
 import (
 	"context"
+	"errors"
 	"testing"
 
 	"notification-microservice/domain"
+	"notification-microservice/internal/ports/outbound"
 )
 
 type idempotentRepository struct {
 	records map[string]bool
 	saves   int
+	active  bool
 }
 
-func (r *idempotentRepository) Save(_ context.Context, notification domain.Notification) (bool, error) {
+func (r *idempotentRepository) Save(_ context.Context, notification domain.Notification) (outbound.NotificationClaimResult, error) {
 	r.saves++
+	if r.active {
+		return outbound.NotificationClaimActive, nil
+	}
 	if r.records == nil {
 		r.records = make(map[string]bool)
 	}
@@ -22,10 +28,10 @@ func (r *idempotentRepository) Save(_ context.Context, notification domain.Notif
 		r.records[notification.ID] = false
 	}
 	if alreadySent {
-		return false, nil
+		return outbound.NotificationAlreadySent, nil
 	}
-	r.records[notification.ID] = true
-	return true, nil
+	r.records[notification.ID] = false
+	return outbound.NotificationClaimed, nil
 }
 
 func (r *idempotentRepository) MarkSent(_ context.Context, notificationID string) error {
@@ -74,6 +80,21 @@ func TestProcessorProcessesSameNotificationOnce(t *testing.T) {
 	}
 	if provider.sends != 1 {
 		t.Errorf("Expected one provider send, got %d", provider.sends)
+	}
+}
+
+func TestProcessorRedeliveryWhileNotificationClaimIsActive(t *testing.T) {
+	repository := &idempotentRepository{active: true}
+	provider := &countingProvider{}
+	processor := NewProcessor(repository, provider)
+	notification := domain.Notification{ID: "event-active", UserID: "user-123", Message: "Hello", Type: "email"}
+
+	err := processor.Process(context.Background(), notification)
+	if !errors.Is(err, ErrNotificationClaimActive) {
+		t.Fatalf("Expected active claim error, got: %v", err)
+	}
+	if provider.sends != 0 {
+		t.Fatalf("Expected provider not to be called while claim is active, got %d calls", provider.sends)
 	}
 }
 

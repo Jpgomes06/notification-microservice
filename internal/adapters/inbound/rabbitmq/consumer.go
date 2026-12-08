@@ -5,7 +5,6 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
-	"time"
 
 	amqp "github.com/rabbitmq/amqp091-go"
 	"github.com/sirupsen/logrus"
@@ -32,10 +31,6 @@ func (c *Consumer) ProcessMessage(ctx context.Context, msg amqp.Delivery) error 
 	}
 	if err := notification.Validate(); err != nil {
 		return err
-	}
-
-	if notification.CreatedAt == "" {
-		notification.CreatedAt = time.Now().Format(time.RFC3339)
 	}
 
 	return c.processor.Process(ctx, notification)
