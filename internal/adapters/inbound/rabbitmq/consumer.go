@@ -16,12 +16,17 @@ import (
 var ErrDeliveriesClosed = errors.New("rabbitmq deliveries channel closed unexpectedly")
 
 type Consumer struct {
-	processor  inbound.NotificationProcessor
-	deliveries <-chan amqp.Delivery
+	processor      inbound.NotificationProcessor
+	deliveries     <-chan amqp.Delivery
+	retryScheduler RetryScheduler
 }
 
-func NewConsumer(processor inbound.NotificationProcessor, deliveries <-chan amqp.Delivery) *Consumer {
-	return &Consumer{processor: processor, deliveries: deliveries}
+type RetryScheduler interface {
+	ScheduleRetry(message []byte) error
+}
+
+func NewConsumer(processor inbound.NotificationProcessor, deliveries <-chan amqp.Delivery, retryScheduler RetryScheduler) *Consumer {
+	return &Consumer{processor: processor, deliveries: deliveries, retryScheduler: retryScheduler}
 }
 
 func (c *Consumer) ProcessMessage(ctx context.Context, msg amqp.Delivery) error {
@@ -51,25 +56,44 @@ func (c *Consumer) Start(ctx context.Context) error {
 				}
 				return ErrDeliveriesClosed
 			}
-			c.handleDelivery(ctx, msg)
+			if err := c.handleDelivery(ctx, msg); err != nil {
+				return err
+			}
 		}
 	}
 }
 
-func (c *Consumer) handleDelivery(ctx context.Context, msg amqp.Delivery) {
+func (c *Consumer) handleDelivery(ctx context.Context, msg amqp.Delivery) error {
 	if ctx.Err() != nil {
 		logrus.Info("Notification consumer stopped due to context cancellation")
-		return
+		return nil
 	}
 
 	if err := c.ProcessMessage(ctx, msg); err != nil {
 		logrus.Errorf("Error processing notification message: %v", err)
-		requeue := !errors.Is(err, domain.ErrInvalidPayload)
-		logDeliveryError("reject", msg.Nack(false, requeue))
-		return
+		if errors.Is(err, domain.ErrInvalidPayload) {
+			logDeliveryError("reject", msg.Nack(false, false))
+			return nil
+		}
+		if !errors.Is(err, inbound.ErrRetryable) {
+			return fmt.Errorf("notification processor returned an unclassified error: %w", err)
+		}
+		if c.retryScheduler == nil {
+			return fmt.Errorf("schedule notification retry: retry scheduler is not configured")
+		}
+		if err := c.retryScheduler.ScheduleRetry(msg.Body); err != nil {
+			return fmt.Errorf("schedule notification retry: %w", err)
+		}
+		if err := msg.Ack(false); err != nil {
+			return fmt.Errorf("acknowledge notification after scheduling retry: %w", err)
+		}
+		return nil
 	}
 
-	logDeliveryError("acknowledge", msg.Ack(false))
+	if err := msg.Ack(false); err != nil {
+		return fmt.Errorf("acknowledge notification: %w", err)
+	}
+	return nil
 }
 
 func logDeliveryError(action string, err error) {

@@ -1,25 +1,26 @@
 package service
 
 import (
-	"errors"
+	"context"
 	"fmt"
 	"time"
 
 	"notification-microservice/domain"
+	"notification-microservice/internal/ports/inbound"
 )
 
 var (
-	ErrNotificationDiscarded = errors.New("notification discarded: user opted out")
-	ErrOptOutCheck           = errors.New("opt-out check failed")
+	ErrNotificationDiscarded = inbound.ErrNotificationDiscarded
+	ErrOptOutCheck           = inbound.ErrOptOutCheck
 )
 
 type (
 	OptOutChecker interface {
-		IsOptedOut(userID string) (bool, error)
+		IsOptedOut(ctx context.Context, userID string) (bool, error)
 	}
 
 	NotificationRepository interface {
-		Publish(notification any) error
+		Publish(ctx context.Context, notification domain.Notification) error
 	}
 )
 
@@ -32,7 +33,7 @@ func NewNotificationService(optOutChecker OptOutChecker, repository Notification
 	return &NotificationService{optOutChecker: optOutChecker, repository: repository}
 }
 
-func (s *NotificationService) Send(notification domain.Notification) error {
+func (s *NotificationService) Send(ctx context.Context, notification domain.Notification) error {
 	if notification.ID == "" {
 		id, err := domain.NewNotificationID()
 		if err != nil {
@@ -40,11 +41,12 @@ func (s *NotificationService) Send(notification domain.Notification) error {
 		}
 		notification.ID = id
 	}
+	notification.CreatedAt = time.Now().Format(time.RFC3339)
 	if err := notification.Validate(); err != nil {
 		return err
 	}
 
-	optedOut, err := s.optOutChecker.IsOptedOut(notification.UserID)
+	optedOut, err := s.optOutChecker.IsOptedOut(ctx, notification.UserID)
 	if err != nil {
 		return fmt.Errorf("%w for user %s: %v", ErrOptOutCheck, notification.UserID, err)
 	}
@@ -52,8 +54,7 @@ func (s *NotificationService) Send(notification domain.Notification) error {
 		return ErrNotificationDiscarded
 	}
 
-	notification.CreatedAt = time.Now().Format(time.RFC3339)
-	if err := s.repository.Publish(notification); err != nil {
+	if err := s.repository.Publish(ctx, notification); err != nil {
 		return fmt.Errorf("send notification: %w", err)
 	}
 	return nil

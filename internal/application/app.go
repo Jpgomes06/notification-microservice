@@ -2,7 +2,6 @@ package application
 
 import (
 	"context"
-	"encoding/json"
 	"errors"
 	"fmt"
 	"net/http"
@@ -10,11 +9,10 @@ import (
 	"time"
 
 	amqp "github.com/rabbitmq/amqp091-go"
-	"github.com/sirupsen/logrus"
 	"go.mongodb.org/mongo-driver/mongo"
 
-	"notification-microservice/domain"
 	rabbitmqgateway "notification-microservice/infra/rabbitmq-gateway"
+	httpadapter "notification-microservice/internal/adapters/inbound/http"
 	rabbitmqadapter "notification-microservice/internal/adapters/inbound/rabbitmq"
 	mongoadapter "notification-microservice/internal/adapters/outbound/mongodb"
 	notificationprovider "notification-microservice/internal/adapters/outbound/notification"
@@ -91,15 +89,12 @@ func (a *App) BuildResources(ctx context.Context) error {
 	database := mongoClient.Database(a.config.MongoDB)
 	consumerRepository := mongoadapter.NewNotificationRepository(database)
 	processor := applicationnotification.NewProcessor(consumerRepository, notificationprovider.NewProvider(database))
-	a.resources.consumer = rabbitmqadapter.NewConsumer(processor, deliveries)
+	a.resources.consumer = rabbitmqadapter.NewConsumer(processor, deliveries, rabbitMQ)
 
 	optOutChecker := repository.RandomOptOutChecker{}
 	notificationRepository := repository.NewNotificationRepository(rabbitMQ)
 	notificationService := service.NewNotificationService(optOutChecker, notificationRepository)
-	mux := http.NewServeMux()
-	mux.HandleFunc("/ping", pingHandler)
-	mux.Handle("/send-notification", errorHandler(sendNotificationHandler(notificationService)))
-	a.resources.server = &http.Server{Addr: a.config.HTTPAddress, Handler: mux}
+	a.resources.server = &http.Server{Addr: a.config.HTTPAddress, Handler: httpadapter.NewHandler(notificationService)}
 	return nil
 }
 
@@ -172,81 +167,6 @@ func (a *App) Close(ctx context.Context) error {
 		}
 	}
 	return firstErr
-}
-
-type NotificationRequest struct {
-	UserID  string `json:"user_id"`
-	Message string `json:"message"`
-	Type    string `json:"type"`
-}
-
-func pingHandler(w http.ResponseWriter, r *http.Request) {
-	if r.Method != http.MethodGet {
-		http.Error(w, "Method not allowed", http.StatusMethodNotAllowed)
-	}
-}
-
-type appHandler func(http.ResponseWriter, *http.Request) error
-
-func errorHandler(fn appHandler) http.HandlerFunc {
-	return func(w http.ResponseWriter, r *http.Request) {
-		if err := fn(w, r); err != nil {
-			writeHTTPError(w, err)
-		}
-	}
-}
-
-func sendNotificationHandler(notificationService *service.NotificationService) appHandler {
-	return func(w http.ResponseWriter, r *http.Request) error {
-		defer r.Body.Close()
-		var req NotificationRequest
-		if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
-			return requestError{message: "Invalid JSON body", status: http.StatusBadRequest}
-		}
-		notification := domain.Notification{UserID: req.UserID, Message: req.Message, Type: req.Type}
-		id, err := domain.NewNotificationID()
-		if err != nil {
-			return err
-		}
-		notification.ID = id
-		if err := notification.Validate(); err != nil {
-			return requestError{message: err.Error(), status: http.StatusBadRequest}
-		}
-		notification.CreatedAt = time.Now().Format(time.RFC3339)
-		if err := notificationService.Send(notification); err != nil {
-			return err
-		}
-		w.Header().Set("Content-Type", "application/json")
-		return json.NewEncoder(w).Encode(map[string]string{"message": "success"})
-	}
-}
-
-type requestError struct {
-	message string
-	status  int
-}
-
-func (e requestError) Error() string { return e.message }
-
-func writeHTTPError(w http.ResponseWriter, err error) {
-	var reqErr requestError
-	if errors.As(err, &reqErr) {
-		http.Error(w, reqErr.message, reqErr.status)
-		return
-	}
-	if errors.Is(err, service.ErrNotificationDiscarded) {
-		w.Header().Set("Content-Type", "application/json")
-		w.WriteHeader(http.StatusAccepted)
-		_ = json.NewEncoder(w).Encode(map[string]string{"message": "notification discarded: user opted out"})
-		return
-	}
-	if errors.Is(err, service.ErrOptOutCheck) {
-		logrus.Errorf("Failed to check opt-out: %v", err)
-		http.Error(w, "Failed to check notification preferences", http.StatusBadGateway)
-		return
-	}
-	logrus.Errorf("Failed to send notification: %v", err)
-	http.Error(w, "Internal Server Error", http.StatusInternalServerError)
 }
 
 func envOrDefault(key, fallback string) string {

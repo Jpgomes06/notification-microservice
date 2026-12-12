@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"testing"
 	"time"
 
@@ -11,6 +12,7 @@ import (
 
 	"notification-microservice/domain"
 	rabbitmqadapter "notification-microservice/internal/adapters/inbound/rabbitmq"
+	"notification-microservice/internal/ports/inbound"
 )
 
 type mockNotificationSaver struct {
@@ -27,6 +29,19 @@ type mockAcknowledger struct {
 	nackCount    int
 	nackRequeue  bool
 	nackMultiple bool
+}
+
+type mockRetryScheduler struct {
+	messages [][]byte
+	err      error
+}
+
+func (m *mockRetryScheduler) ScheduleRetry(message []byte) error {
+	if m.err != nil {
+		return m.err
+	}
+	m.messages = append(m.messages, append([]byte(nil), message...))
+	return nil
 }
 
 func (m *mockAcknowledger) Ack(uint64, bool) error {
@@ -57,7 +72,7 @@ func (m *mockNotificationSaver) Save(ctx context.Context, notification domain.No
 
 func TestConsumer_ProcessMessage_Success(t *testing.T) {
 	mockSaver := &mockNotificationSaver{}
-	c := rabbitmqadapter.NewConsumer(mockProcessor{save: mockSaver.Save}, nil)
+	c := rabbitmqadapter.NewConsumer(mockProcessor{save: mockSaver.Save}, nil, nil)
 
 	notification := domain.Notification{
 		ID:        "event-123",
@@ -92,7 +107,7 @@ func TestConsumer_ProcessMessage_Success(t *testing.T) {
 
 func TestConsumer_ProcessMessage_InvalidJSON(t *testing.T) {
 	mockSaver := &mockNotificationSaver{}
-	c := rabbitmqadapter.NewConsumer(mockProcessor{save: mockSaver.Save}, nil)
+	c := rabbitmqadapter.NewConsumer(mockProcessor{save: mockSaver.Save}, nil, nil)
 
 	msg := amqp.Delivery{
 		Body: []byte("invalid json"),
@@ -123,7 +138,7 @@ func TestConsumer_ProcessMessage_InvalidNotification(t *testing.T) {
 			c := rabbitmqadapter.NewConsumer(mockProcessor{save: func(context.Context, domain.Notification) error {
 				processorCalled = true
 				return nil
-			}}, nil)
+			}}, nil, nil)
 
 			err := c.ProcessMessage(context.Background(), amqp.Delivery{Body: []byte(tt.body)})
 			if !errors.Is(err, domain.ErrInvalidPayload) {
@@ -140,7 +155,7 @@ func TestConsumer_ProcessMessage_SaverError(t *testing.T) {
 	mockSaver := &mockNotificationSaver{
 		err: errors.New("database connection failed"),
 	}
-	c := rabbitmqadapter.NewConsumer(mockProcessor{save: mockSaver.Save}, nil)
+	c := rabbitmqadapter.NewConsumer(mockProcessor{save: mockSaver.Save}, nil, nil)
 
 	notification := domain.Notification{
 		ID:        "event-999",
@@ -161,23 +176,28 @@ func TestConsumer_ProcessMessage_SaverError(t *testing.T) {
 	}
 }
 
-func TestConsumer_HandleDeliveryNackBehavior(t *testing.T) {
+func TestConsumer_HandleDeliveryRetryBehavior(t *testing.T) {
 	tests := []struct {
 		name         string
 		body         []byte
 		processorErr error
+		wantAck      int
+		wantNack     int
 		wantRequeue  bool
+		wantRetry    bool
 	}{
 		{
 			name:        "invalid payload is discarded",
 			body:        []byte("invalid json"),
+			wantNack:    1,
 			wantRequeue: false,
 		},
 		{
-			name:         "processing failure is requeued",
+			name:         "processing failure is scheduled for delayed retry",
 			body:         []byte(`{"notification_id":"event-123","user_id":"user-123","message":"Hello","type":"email","created_at":"2026-12-02T10:00:00Z"}`),
-			processorErr: errors.New("database connection failed"),
-			wantRequeue:  true,
+			processorErr: fmt.Errorf("%w: notification claim is still active", inbound.ErrRetryable),
+			wantAck:      1,
+			wantRetry:    true,
 		},
 	}
 
@@ -191,19 +211,26 @@ func TestConsumer_HandleDeliveryNackBehavior(t *testing.T) {
 			processor := mockProcessor{save: func(context.Context, domain.Notification) error {
 				return tt.processorErr
 			}}
-			consumer := rabbitmqadapter.NewConsumer(processor, deliveries)
+			retryScheduler := &mockRetryScheduler{}
+			consumer := rabbitmqadapter.NewConsumer(processor, deliveries, retryScheduler)
 			if err := consumer.Start(context.Background()); !errors.Is(err, rabbitmqadapter.ErrDeliveriesClosed) {
 				t.Fatalf("Expected ErrDeliveriesClosed after processing delivery, got: %v", err)
 			}
 
-			if acknowledger.nackCount != 1 {
-				t.Fatalf("Expected one Nack, got %d", acknowledger.nackCount)
+			if acknowledger.nackCount != tt.wantNack {
+				t.Fatalf("Expected Nack count %d, got %d", tt.wantNack, acknowledger.nackCount)
 			}
 			if acknowledger.nackRequeue != tt.wantRequeue {
 				t.Errorf("Expected requeue=%t, got %t", tt.wantRequeue, acknowledger.nackRequeue)
 			}
 			if acknowledger.nackMultiple {
 				t.Error("Expected Nack multiple=false")
+			}
+			if got := len(retryScheduler.messages); (got == 1) != tt.wantRetry {
+				t.Errorf("Expected scheduled retry=%t, got %d scheduled messages", tt.wantRetry, got)
+			}
+			if acknowledger.ackCount != tt.wantAck {
+				t.Errorf("Expected Ack count %d, got %d", tt.wantAck, acknowledger.ackCount)
 			}
 		})
 	}
@@ -214,7 +241,7 @@ func TestConsumer_Start_ReturnsErrorWhenDeliveriesClose(t *testing.T) {
 	close(deliveries)
 	consumer := rabbitmqadapter.NewConsumer(mockProcessor{save: func(context.Context, domain.Notification) error {
 		return nil
-	}}, deliveries)
+	}}, deliveries, nil)
 
 	err := consumer.Start(context.Background())
 	if !errors.Is(err, rabbitmqadapter.ErrDeliveriesClosed) {
@@ -229,7 +256,7 @@ func TestConsumer_StartReturnsNilWhenContextIsCanceled(t *testing.T) {
 
 	consumer := rabbitmqadapter.NewConsumer(mockProcessor{save: func(context.Context, domain.Notification) error {
 		return nil
-	}}, deliveries)
+	}}, deliveries, nil)
 	if err := consumer.Start(ctx); err != nil {
 		t.Fatalf("Expected nil after context cancellation, got: %v", err)
 	}

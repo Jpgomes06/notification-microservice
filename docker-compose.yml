@@ -23,9 +23,15 @@ services:
       MONGO_INITDB_DATABASE: notification_db
     volumes:
       - mongo_data:/data/db
+    healthcheck:
+      test: ["CMD", "mongosh", "--quiet", "--eval", "db.adminCommand('ping').ok"]
+      interval: 5s
+      timeout: 5s
+      retries: 5
 
   notification-service:
     build: .
+    restart: unless-stopped
     ports:
       - "8080:8080"
     environment:
@@ -36,7 +42,7 @@ services:
       rabbitmq:
         condition: service_healthy
       mongodb:
-        condition: service_started
+        condition: service_healthy
 
 volumes:
   mongo_data:

@@ -1,12 +1,14 @@
 package repository
 
 import (
-	"encoding/json"
+	"context"
 	"fmt"
+
+	"notification-microservice/domain"
 )
 
 type NotificationPublisher interface {
-	PublishNotification(message []byte) error
+	PublishNotification(ctx context.Context, notification domain.Notification) error
 }
 
 type NotificationRepository struct {
@@ -17,13 +19,8 @@ func NewNotificationRepository(publisher NotificationPublisher) *NotificationRep
 	return &NotificationRepository{publisher: publisher}
 }
 
-func (r *NotificationRepository) Publish(notification any) error {
-	message, err := json.Marshal(notification)
-	if err != nil {
-		return fmt.Errorf("encode notification: %w", err)
-	}
-
-	if err := r.publisher.PublishNotification(message); err != nil {
+func (r *NotificationRepository) Publish(ctx context.Context, notification domain.Notification) error {
+	if err := r.publisher.PublishNotification(ctx, notification); err != nil {
 		return fmt.Errorf("publish notification: %w", err)
 	}
 	return nil

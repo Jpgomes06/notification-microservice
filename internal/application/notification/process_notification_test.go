@@ -3,6 +3,8 @@ package notification
 import (
 	"context"
 	"errors"
+	"strconv"
+	"sync"
 	"testing"
 
 	"notification-microservice/domain"
@@ -10,15 +12,16 @@ import (
 )
 
 type idempotentRepository struct {
-	records map[string]bool
-	saves   int
-	active  bool
+	records     map[string]bool
+	claimTokens map[string]string
+	saves       int
+	active      bool
 }
 
-func (r *idempotentRepository) Save(_ context.Context, notification domain.Notification) (outbound.NotificationClaimResult, error) {
+func (r *idempotentRepository) Claim(_ context.Context, notification domain.Notification) (outbound.NotificationClaim, error) {
 	r.saves++
 	if r.active {
-		return outbound.NotificationClaimActive, nil
+		return outbound.NotificationClaim{Status: outbound.NotificationClaimActive}, nil
 	}
 	if r.records == nil {
 		r.records = make(map[string]bool)
@@ -28,19 +31,30 @@ func (r *idempotentRepository) Save(_ context.Context, notification domain.Notif
 		r.records[notification.ID] = false
 	}
 	if alreadySent {
-		return outbound.NotificationAlreadySent, nil
+		return outbound.NotificationClaim{Status: outbound.NotificationAlreadySent}, nil
 	}
-	r.records[notification.ID] = false
-	return outbound.NotificationClaimed, nil
+	if r.claimTokens == nil {
+		r.claimTokens = make(map[string]string)
+	}
+	r.claimTokens[notification.ID] = "test-claim-token"
+	return outbound.NotificationClaim{Status: outbound.NotificationClaimed, Token: r.claimTokens[notification.ID]}, nil
 }
 
-func (r *idempotentRepository) MarkSent(_ context.Context, notificationID string) error {
+func (r *idempotentRepository) MarkSent(_ context.Context, notificationID, claimToken string) error {
+	if r.claimTokens[notificationID] != claimToken {
+		return errors.New("notification claim was lost")
+	}
 	r.records[notificationID] = true
+	delete(r.claimTokens, notificationID)
 	return nil
 }
 
-func (r *idempotentRepository) Release(_ context.Context, notificationID string) error {
-	delete(r.records, notificationID)
+func (r *idempotentRepository) Release(_ context.Context, notificationID, claimToken string) error {
+	if r.claimTokens[notificationID] != claimToken {
+		return errors.New("notification claim was lost")
+	}
+	delete(r.claimTokens, notificationID)
+	r.records[notificationID] = false
 	return nil
 }
 
@@ -95,6 +109,109 @@ func TestProcessorRedeliveryWhileNotificationClaimIsActive(t *testing.T) {
 	}
 	if provider.sends != 0 {
 		t.Fatalf("Expected provider not to be called while claim is active, got %d calls", provider.sends)
+	}
+}
+
+type leaseRepository struct {
+	mu         sync.Mutex
+	status     string
+	claimToken string
+	claimCount int
+}
+
+func (r *leaseRepository) Claim(_ context.Context, _ domain.Notification) (outbound.NotificationClaim, error) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	if r.status == "sent" {
+		return outbound.NotificationClaim{Status: outbound.NotificationAlreadySent}, nil
+	}
+	r.claimCount++
+	r.status = "sending"
+	r.claimToken = "lease-" + strconv.Itoa(r.claimCount)
+	return outbound.NotificationClaim{Status: outbound.NotificationClaimed, Token: r.claimToken}, nil
+}
+
+func (r *leaseRepository) Release(_ context.Context, _ string, claimToken string) error {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	if r.status != "sending" || r.claimToken != claimToken {
+		return errors.New("notification claim was lost")
+	}
+	r.status = "pending"
+	r.claimToken = ""
+	return nil
+}
+
+func (r *leaseRepository) MarkSent(_ context.Context, _ string, claimToken string) error {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	if r.status != "sending" || r.claimToken != claimToken {
+		return errors.New("notification claim was lost")
+	}
+	r.status = "sent"
+	r.claimToken = ""
+	return nil
+}
+
+type controlledProvider struct {
+	started   chan int
+	results   [2]chan error
+	mu        sync.Mutex
+	callCount int
+}
+
+func (p *controlledProvider) Send(_ context.Context, _ domain.Notification) error {
+	p.mu.Lock()
+	call := p.callCount
+	p.callCount++
+	p.mu.Unlock()
+	p.started <- call
+	return <-p.results[call]
+}
+
+func TestProcessorStaleWorkerCannotReleaseOrMarkReclaimedLease(t *testing.T) {
+	repository := &leaseRepository{}
+	provider := &controlledProvider{
+		started: make(chan int, 2),
+		results: [2]chan error{make(chan error, 1), make(chan error, 1)},
+	}
+	processor := NewProcessor(repository, provider)
+	notification := domain.Notification{ID: "event-lease", UserID: "user-123", Message: "Hello", Type: "email"}
+
+	workerAResult := make(chan error, 1)
+	go func() { workerAResult <- processor.Process(context.Background(), notification) }()
+	if call := <-provider.started; call != 0 {
+		t.Fatalf("Expected worker A to start first, got call %d", call)
+	}
+
+	workerBResult := make(chan error, 1)
+	go func() { workerBResult <- processor.Process(context.Background(), notification) }()
+	if call := <-provider.started; call != 1 {
+		t.Fatalf("Expected worker B to reclaim second, got call %d", call)
+	}
+
+	provider.results[0] <- errors.New("worker A failed after its lease expired")
+	if err := <-workerAResult; err == nil {
+		t.Fatal("Expected stale worker A release to fail")
+	}
+
+	if err := repository.MarkSent(context.Background(), notification.ID, "lease-1"); err == nil {
+		t.Fatal("Expected stale worker A mark-sent to fail")
+	}
+	repository.mu.Lock()
+	if repository.status != "sending" || repository.claimToken != "lease-2" {
+		t.Fatalf("Expected worker B's lease to remain active, got status=%q token=%q", repository.status, repository.claimToken)
+	}
+	repository.mu.Unlock()
+
+	provider.results[1] <- nil
+	if err := <-workerBResult; err != nil {
+		t.Fatalf("Expected worker B to finish with its current lease, got: %v", err)
+	}
+	repository.mu.Lock()
+	defer repository.mu.Unlock()
+	if repository.status != "sent" {
+		t.Fatalf("Expected worker B to mark the notification sent, got status=%q", repository.status)
 	}
 }
 

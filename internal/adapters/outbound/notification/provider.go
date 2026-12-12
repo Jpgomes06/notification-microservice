@@ -4,7 +4,6 @@ import (
 	"context"
 	"fmt"
 
-	"github.com/sirupsen/logrus"
 	"go.mongodb.org/mongo-driver/bson"
 	"go.mongodb.org/mongo-driver/mongo"
 
@@ -35,11 +34,9 @@ func (p *Provider) Send(ctx context.Context, notification domain.Notification) e
 	}
 	if _, err := p.collection.InsertOne(ctx, document); err != nil {
 		if mongo.IsDuplicateKeyError(err) {
-			logrus.Infof("Fake notification already sent (ID: %s)", notification.ID)
 			return nil
 		}
 		return fmt.Errorf("persist fake notification send: %w", err)
 	}
-	logrus.Infof("Fake notification sent (ID: %s, User: %s, Type: %s)", notification.ID, notification.UserID, notification.Type)
 	return nil
 }

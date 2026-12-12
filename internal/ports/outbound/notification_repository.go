@@ -6,16 +6,21 @@ import (
 	"notification-microservice/domain"
 )
 
-type NotificationClaimResult int
+type NotificationClaimStatus int
 
 const (
-	NotificationClaimed NotificationClaimResult = iota
+	NotificationClaimed NotificationClaimStatus = iota
 	NotificationAlreadySent
 	NotificationClaimActive
 )
 
+type NotificationClaim struct {
+	Status NotificationClaimStatus
+	Token  string
+}
+
 type NotificationRepository interface {
-	Save(ctx context.Context, notification domain.Notification) (NotificationClaimResult, error)
-	Release(ctx context.Context, notificationID string) error
-	MarkSent(ctx context.Context, notificationID string) error
+	Claim(ctx context.Context, notification domain.Notification) (NotificationClaim, error)
+	Release(ctx context.Context, notificationID, claimToken string) error
+	MarkSent(ctx context.Context, notificationID, claimToken string) error
 }
