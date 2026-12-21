@@ -12,9 +12,10 @@ import (
 )
 
 type NotificationRequest struct {
-	UserID  string `json:"user_id"`
-	Message string `json:"message"`
-	Type    string `json:"type"`
+	UserID      string `json:"user_id"`
+	Message     string `json:"message"`
+	Type        string `json:"type"`
+	ScheduledAt string `json:"scheduled_at,omitempty"`
 }
 
 type appHandler func(http.ResponseWriter, *http.Request) error
@@ -58,7 +59,9 @@ func sendNotificationHandler(sender inbound.NotificationSender) appHandler {
 		if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
 			return requestError{message: "Invalid JSON body", status: http.StatusBadRequest}
 		}
-		notification := domain.Notification{UserID: req.UserID, Message: req.Message, Type: req.Type}
+		notification := domain.Notification{
+			UserID: req.UserID, Message: req.Message, Type: req.Type, ScheduledAt: req.ScheduledAt,
+		}
 		if err := sender.Send(r.Context(), notification); err != nil {
 			return err
 		}

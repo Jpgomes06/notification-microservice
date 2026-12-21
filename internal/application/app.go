@@ -35,6 +35,7 @@ type resources struct {
 	rabbitMQ    *rabbitmqgateway.Client
 	deliveries  <-chan amqp.Delivery
 	consumer    *rabbitmqadapter.Consumer
+	scheduler   *applicationnotification.Scheduler
 	server      *http.Server
 }
 
@@ -88,12 +89,14 @@ func (a *App) BuildResources(ctx context.Context) error {
 
 	database := mongoClient.Database(a.config.MongoDB)
 	consumerRepository := mongoadapter.NewNotificationRepository(database)
-	processor := applicationnotification.NewProcessor(consumerRepository, notificationprovider.NewProvider(database))
+	provider := notificationprovider.NewProvider(database)
+	processor := applicationnotification.NewProcessor(consumerRepository, provider)
 	a.resources.consumer = rabbitmqadapter.NewConsumer(processor, deliveries, rabbitMQ)
+	a.resources.scheduler = applicationnotification.NewScheduler(consumerRepository, provider)
 
 	optOutChecker := repository.RandomOptOutChecker{}
 	notificationRepository := repository.NewNotificationRepository(rabbitMQ)
-	notificationService := service.NewNotificationService(optOutChecker, notificationRepository)
+	notificationService := service.NewNotificationService(optOutChecker, notificationRepository, consumerRepository)
 	a.resources.server = &http.Server{Addr: a.config.HTTPAddress, Handler: httpadapter.NewHandler(notificationService)}
 	return nil
 }
@@ -105,6 +108,12 @@ func (a *App) Run(ctx context.Context) error {
 	consumerErrors := make(chan error, 1)
 	consumerCtx, cancelConsumer := context.WithCancel(ctx)
 	go func() { consumerErrors <- a.resources.consumer.Start(consumerCtx) }()
+	schedulerCtx, cancelScheduler := context.WithCancel(ctx)
+	schedulerDone := make(chan struct{})
+	go func() {
+		defer close(schedulerDone)
+		a.resources.scheduler.Run(schedulerCtx)
+	}()
 
 	serverErrors := make(chan error, 1)
 	go func() { serverErrors <- a.resources.server.ListenAndServe() }()
@@ -132,6 +141,8 @@ func (a *App) Run(ctx context.Context) error {
 	cancelShutdown()
 
 	cancelConsumer()
+	cancelScheduler()
+	<-schedulerDone
 	if a.resources.rabbitMQ != nil {
 		if err := a.resources.rabbitMQ.CloseConsumer(); err != nil && runErr == nil {
 			runErr = fmt.Errorf("close RabbitMQ consumer: %w", err)
