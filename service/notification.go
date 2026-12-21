@@ -22,15 +22,20 @@ type (
 	NotificationRepository interface {
 		Publish(ctx context.Context, notification domain.Notification) error
 	}
+
+	ScheduledNotificationRepository interface {
+		Schedule(ctx context.Context, notification domain.Notification) error
+	}
 )
 
 type NotificationService struct {
-	optOutChecker OptOutChecker
-	repository    NotificationRepository
+	optOutChecker       OptOutChecker
+	repository          NotificationRepository
+	scheduledRepository ScheduledNotificationRepository
 }
 
-func NewNotificationService(optOutChecker OptOutChecker, repository NotificationRepository) *NotificationService {
-	return &NotificationService{optOutChecker: optOutChecker, repository: repository}
+func NewNotificationService(optOutChecker OptOutChecker, repository NotificationRepository, scheduledRepository ScheduledNotificationRepository) *NotificationService {
+	return &NotificationService{optOutChecker: optOutChecker, repository: repository, scheduledRepository: scheduledRepository}
 }
 
 func (s *NotificationService) Send(ctx context.Context, notification domain.Notification) error {
@@ -52,6 +57,16 @@ func (s *NotificationService) Send(ctx context.Context, notification domain.Noti
 	}
 	if optedOut {
 		return ErrNotificationDiscarded
+	}
+
+	if notification.ScheduledAt != "" {
+		if s.scheduledRepository == nil {
+			return fmt.Errorf("schedule notification: scheduled notification repository is not configured")
+		}
+		if err := s.scheduledRepository.Schedule(ctx, notification); err != nil {
+			return fmt.Errorf("schedule notification: %w", err)
+		}
+		return nil
 	}
 
 	if err := s.repository.Publish(ctx, notification); err != nil {
